@@ -246,13 +246,29 @@ def split_model_into_stages(
     pp_rank = pp_mesh.get_local_rank()
     pp_size = pp_mesh.size()
     # Detect model structure
+
+    # HuggingFace models have a model attribute
     has_model_attr = hasattr(model, "model")
-    has_rotary_emb = hasattr(model.model, "rotary_emb") if has_model_attr else hasattr(model, "rotary_emb")
+
+    # Nemotron models have a backbone attribute
+    has_backbone_attr = hasattr(model, "backbone")
+
+    # Both HuggingFace has a rotary_emb attribute
+    if not has_backbone_attr:
+        has_rotary_emb = hasattr(model.model, "rotary_emb") if has_model_attr else hasattr(model, "rotary_emb")
+    else:
+        # NemotronH models has backbone.embeddings attribute
+        has_rotary_emb = None  # NemotronH models do not have a rotary_emb attribute
+
+    # Both HuggingFace and Nemotron models have a lm_head attribute
     has_lm_head = hasattr(model, "lm_head")
 
     if has_model_attr:
         # Models like LlamaForCausalLM have model.layers
         num_layers = len(model.model.layers)
+    elif has_backbone_attr:
+        # Nemotron models have a backbone.layers attribute
+        num_layers = len(model.backbone.layers)
     else:
         # Direct model access
         num_layers = len(model.layers)
@@ -270,7 +286,7 @@ def split_model_into_stages(
     )
 
     # Auto-generate module split if not provided
-    if module_names_per_stage is None:
+    if module_names_per_stage is None and not has_backbone_attr:
         module_names_per_stage = generate_hf_model_fqn_per_model_part(
             num_stages=num_virtual_stages,
             num_layers=num_layers,
@@ -279,6 +295,8 @@ def split_model_into_stages(
             include_rotary_emb=has_rotary_emb,
             fqn_prefix="model." if has_model_attr else "",
         )
+    elif module_names_per_stage is None and has_backbone_attr:
+        raise ValueError("Module names per stage must be provided for NemotronH models")
 
     def _build_stage_from_modules(
         stage_idx: int, module_names: list[str], num_stages: int
@@ -292,7 +310,9 @@ def split_model_into_stages(
         # Create a set of modules to keep
         modules_to_keep = set(module_names)
         logger.info(
-            f"PP Rank {pp_rank}: Stage {stage_idx}: Keeping modules: {sorted(modules_to_keep, key=lambda x: x.split('.')[-1])}"
+            f"PP Rank {pp_rank}: Stage {stage_idx}: Keeping modules: {sorted(modules_to_keep, key=lambda x: x.split(
+                    '.'
+                )[-1])}"
         )
 
         # Helper function to handle nested module removal
@@ -327,9 +347,8 @@ def split_model_into_stages(
                             setattr(parent_module, name, nn.ModuleDict())
 
                 # Handle other modules
-                elif (
-                    full_name not in modules_to_keep
-                    and not any(kept_name.startswith(full_name + ".") for kept_name in modules_to_keep)
+                elif full_name not in modules_to_keep and not any(
+                    kept_name.startswith(full_name + ".") for kept_name in modules_to_keep
                 ):
                     # This module and its children are not needed
                     setattr(parent_module, name, None)
@@ -367,6 +386,7 @@ def split_model_into_stages(
             module_names,
             total_stages,
         )
+        logger.info(f"PP Rank {pp_rank}: Stage {stage_idx}: Model chunk: {model_chunk}")
         stages.append(stage)
         models.append(model_chunk)
 
@@ -484,7 +504,7 @@ def pipeline_model(
         pp_axis_name,
         pipeline_parallel_schedule,
         device,
-        module_fqns_per_model_part,
+        module_fqns_per_model_part,  # module_names_per_stage, how the model is split into stages list of lists of strings
         layers_per_stage=layers_per_stage,
         patch_inner_model=patch_inner_model,
         patch_causal_lm_model=patch_causal_lm_model,

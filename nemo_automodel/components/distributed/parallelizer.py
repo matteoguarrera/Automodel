@@ -225,7 +225,9 @@ class NemotronHParallelizationStrategy(ParallelizationStrategy):
         assert not sequence_parallel, "Sequence parallelism is not supported for NemotronHForCausalLM"
         logger.info("Custom parallel plan is not supported for NemotronHForCausalLM. Using NemotronH-specific TP plan.")
 
-        layers: torch.nn.ModuleList = model.backbone.layers
+        backbone_layers = model.backbone.layers
+        # PP split may replace ModuleList with ModuleDict (str key -> module); iterate over modules
+        layers = list(backbone_layers.values()) if isinstance(backbone_layers, nn.ModuleDict) else list(backbone_layers)
         tp_mesh = device_mesh[tp_mesh_name]
         if tp_mesh.size() > 1:
             model_tp_plan: dict[str, ParallelStyle] = {
@@ -239,17 +241,23 @@ class NemotronHParallelizationStrategy(ParallelizationStrategy):
 
             parallelize_module(model, tp_mesh, model_tp_plan)
 
-            for layer in model.backbone.layers:
+            for layer in layers:
                 if layer.block_type == "mlp":
                     parallelize_module(layer, tp_mesh, mlp_tp_plan)
 
         if activation_checkpointing:
-            for i in range(len(layers)):
-                if layers[i].block_type == "mlp":
-                    layers[i] = checkpoint_wrapper(layers[i])
-
-                if layers[i].block_type == "mamba":
-                    layers[i] = checkpoint_wrapper(layers[i])
+            if isinstance(backbone_layers, nn.ModuleDict):
+                for k in list(backbone_layers.keys()):
+                    layer = backbone_layers[k]
+                    if layer.block_type == "mlp" or layer.block_type == "mamba":
+                        backbone_layers[k] = checkpoint_wrapper(layer)
+                layers = list(backbone_layers.values())
+            else:
+                for i in range(len(layers)):
+                    if layers[i].block_type == "mlp":
+                        layers[i] = checkpoint_wrapper(layers[i])
+                    if layers[i].block_type == "mamba":
+                        layers[i] = checkpoint_wrapper(layers[i])
 
         dp_mesh_dim_names = (dp_replicate_mesh_name, dp_shard_cp_mesh_name)
         dp_mesh = device_mesh[dp_mesh_dim_names]
@@ -527,7 +535,9 @@ def get_hf_tp_shard_plan(model):
     # Check inner model's _tp_plan and add prefix
     if hasattr(inner_model, "_tp_plan") and inner_model._tp_plan is not None:
         inner_plan_prefixed = {f"{model_prefix}.{k}": v for k, v in inner_model._tp_plan.items()}
-        logger.info(f"[DEBUG] Found inner_model._tp_plan on {type(inner_model).__name__}, prefixing with '{model_prefix}': {inner_plan_prefixed}")
+        logger.info(
+            f"[DEBUG] Found inner_model._tp_plan on {type(inner_model).__name__}, prefixing with '{model_prefix}': {inner_plan_prefixed}"
+        )
         hf_tp_plan.update(inner_plan_prefixed)
 
     assert len(hf_tp_plan) > 0, (

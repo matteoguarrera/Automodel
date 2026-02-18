@@ -40,12 +40,15 @@ def create_pipeline_forward_inner(model_class_name: str = "AutoModel") -> Callab
         causal_mask_mapping: Optional[dict] = None,
         **kwargs,
     ) -> Union[torch.Tensor, BaseModelOutputWithPast]:
-        # Embeddings handling
+        # Embeddings handling (HF: embed_tokens; Nemotron: backbone.embeddings)
+        embed_module = getattr(self, "embed_tokens", None) or (
+            getattr(self, "backbone", None) and getattr(getattr(self, "backbone"), "embeddings", None)
+        )
         if inputs_embeds is None:
-            if hasattr(self, "embed_tokens") and self.embed_tokens is not None:
+            if embed_module is not None:
                 if input_ids is None:
                     raise ValueError("You must provide either input_ids or inputs_embeds")
-                inputs_embeds = self.embed_tokens(input_ids)
+                inputs_embeds = embed_module(input_ids)
             else:
                 if (
                     input_ids is not None
@@ -105,31 +108,43 @@ def create_pipeline_forward_inner(model_class_name: str = "AutoModel") -> Callab
         if hasattr(self, "rotary_emb") and self.rotary_emb is not None:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
-        if hasattr(self, "layers") and self.layers is not None:
-            # Works for dict-like or list-like containers
-            layer_iter = self.layers.values() if hasattr(self.layers, "values") else self.layers
+        layers_module = getattr(self, "layers", None) or (
+            getattr(self, "backbone", None) and getattr(getattr(self, "backbone"), "layers", None)
+        )
+        if layers_module is not None:
+            layer_iter = layers_module.values() if hasattr(layers_module, "values") else layers_module
+            is_backbone = getattr(self, "backbone", None) is not None
             for decoder_layer in layer_iter:
                 layer_attention_mask = causal_mask_mapping.get("full_attention")
                 if hasattr(decoder_layer, "attention_type"):
                     layer_attention_mask = causal_mask_mapping.get(
                         getattr(decoder_layer, "attention_type"), causal_mask_mapping.get("full_attention")
                     )
+                if is_backbone:
+                    # NemotronHBlock etc. take (hidden_states, attention_mask), not position_ids
+                    hidden_states = decoder_layer(hidden_states, attention_mask=layer_attention_mask, **kwargs)
+                else:
+                    hidden_states = decoder_layer(
+                        hidden_states,
+                        attention_mask=layer_attention_mask,
+                        position_ids=position_ids,
+                        past_key_value=past_key_values,
+                        use_cache=use_cache,
+                        cache_position=cache_position,
+                        position_embeddings=position_embeddings,
+                        **kwargs,
+                    )
 
-                hidden_states = decoder_layer(
-                    hidden_states,
-                    attention_mask=layer_attention_mask,
-                    position_ids=position_ids,
-                    past_key_value=past_key_values,
-                    use_cache=use_cache,
-                    cache_position=cache_position,
-                    position_embeddings=position_embeddings,
-                    **kwargs,
-                )
-
-        if hasattr(self, "norm") and self.norm is not None:
-            hidden_states = self.norm(hidden_states)
+        norm_module = getattr(self, "norm", None) or (
+            getattr(self, "backbone", None) and getattr(getattr(self, "backbone"), "norm_f", None)
+        )
+        if norm_module is not None:
+            hidden_states = norm_module(hidden_states)
 
         if model_class_name == "PipelineStage":
+            lm_head = getattr(self, "lm_head", None)
+            if lm_head is not None:
+                return lm_head(hidden_states)
             return hidden_states
         else:
             return BaseModelOutputWithPast(
