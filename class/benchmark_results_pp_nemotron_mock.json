@@ -1,0 +1,16 @@
+{
+  "total_steps": 4,
+  "warmup_steps": 1,
+  "training_steps": 3,
+  "setup_time_seconds": 19.513708353042603,
+  "warmup_time_seconds": 208.41258835792542,
+  "training_time_seconds": 41.893874406814575,
+  "avg_iter_time_seconds": 13.964624802271524,
+  "avg_mfu_percent": 1.1067543232624446,
+  "tflops_per_gpu": 1222.831950004224,
+  "peak_tflops": 989,
+  "world_size": 8,
+  "global_batch_size": 64,
+  "local_batch_size": 32,
+  "seq_len": 1024
+}
